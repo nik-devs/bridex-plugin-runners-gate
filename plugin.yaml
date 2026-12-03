@@ -3,7 +3,7 @@
 # callback) and agent wakeups, which only in-process plugins have — a catalog
 # install of kind "tool" would run out-of-process and silently lose both.
 name: runners-gate
-version: 0.6.5
+version: 0.7.0
 kind: integration
 description: Submit heavy operations to Cloud Run Jobs workers and wake the requesting agent on completion — HMAC callback for speed, execution polling for truth. Multiple runners route by operation name.
 entry: index.mjs
@@ -25,3 +25,7 @@ config_schema:
       type: number
       title: Price per runner minute, USD
       description: Optional — turns runner seconds into dollars on task pages and spend tables
+    bundle_cache:
+      type: boolean
+      title: Cache media on the runner
+      description: A script's media files go to the bucket once (cache/<sha256>) instead of in every bundle. Needs a runner image that reads cache_manifest (cloud-runner-montage 0.6.14+) and a lifecycle rule deleting cache/ after 7 days

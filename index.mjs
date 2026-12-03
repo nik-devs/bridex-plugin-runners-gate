@@ -129,13 +129,19 @@ export default async function activate(ctx) {
 
   // -- GCP auth via the VM's metadata server (no key files) -----------------
 
+  // one token until five minutes before it expires: a cached bundle checks
+  // hundreds of objects, each would have asked the metadata server again
+  let token = { value: "", until: 0 };
   async function gcpToken() {
+    if (token.value && Date.now() < token.until) return token.value;
     const res = await fetch(
       "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
       { headers: { "Metadata-Flavor": "Google" } },
     );
     if (!res.ok) throw new Error(`metadata token: HTTP ${res.status} (runners-gate is GCP-resident by design)`);
-    return (await res.json()).access_token;
+    const t = await res.json();
+    token = { value: t.access_token, until: Date.now() + Math.max(0, (Number(t.expires_in) || 0) - 300) * 1000 };
+    return t.access_token;
   }
 
   async function launchExecution(runnerName, jobId, op, args, inputs, deadlineMin) {
@@ -199,7 +205,7 @@ export default async function activate(ctx) {
     const bucket = job.bucket || defaultBucket;
     for (const rel of job.outputs ?? []) {
       const dest = path.join(ctx.paths.workspaceArtifacts(job.workspace), "renders", jobId, path.basename(rel));
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      await fs.promises.mkdir(path.dirname(dest), { recursive: true });
       const token = await gcpToken();
       const res = await fetch(
         `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(rel)}?alt=media`,
@@ -207,7 +213,7 @@ export default async function activate(ctx) {
       );
       if (!res.ok) throw new Error(`GCS fetch ${rel}: HTTP ${res.status}`);
       await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(dest));
-      saved.push(`artifacts/renders/${jobId}/${path.basename(rel)}`);
+      saved.push({ rel: `artifacts/renders/${jobId}/${path.basename(rel)}`, object: rel, dest });
     }
     return saved;
   }
@@ -292,6 +298,131 @@ export default async function activate(ctx) {
     return (text.match(REF) ?? []).map((m) => m.replace(/[.:]+$/, "").replace(/\/+$/, ""));
   }
 
+  // -- content cache: a media file goes to the bucket once ------------------
+  //
+  // A step's work folder holds every earlier version of the order: on
+  // 2026-12-02 one master lay in five folders of the same bundle, a step
+  // shipped 1–2 GB to use 50–300 MB, and the finishers uploaded 118 GB in
+  // eleven hours, each step's results riding up again with the next one.
+  // With bundle_cache on (the runner image must read cache_manifest), a
+  // media file of a megabyte or more is kept once under cache/<sha256>; the
+  // bundle carries the small files and a list of path → hash, and the worker
+  // copies the rest out of its mounted bucket. A job's outputs are copied
+  // into the cache inside the bucket, so they never come back up.
+  const bundleCache = cfg.bundle_cache === true;
+  const CACHE_MIN = 1_000_000;
+  // the bucket's lifecycle deletes cache/ objects 7 days after they were
+  // written; one older than this is written again before a job leans on it
+  const CACHE_FRESH_MS = 5 * 86_400_000;
+  /** path → { size, mtimeMs, sha }: a file is hashed again only when it changed */
+  const hashMemo = new Map();
+  /** bucket/sha → { created, checked } of objects seen in the cache */
+  const cachedAt = new Map();
+  const cacheable = (p, size) => size >= CACHE_MIN && !TEXT.has(path.extname(p).toLowerCase());
+  const gcsObject = (bucket, name) => `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(name)}`;
+
+  async function eachLimit(items, n, fn) {
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+      while (next < items.length) await fn(items[next++]);
+    }));
+  }
+
+  /** sha256 of each file, hashed by sha256sum off the server's thread; a file that vanished meanwhile is left out. */
+  async function hashFiles(list) {
+    const out = new Map();
+    const todo = [];
+    for (const f of list) {
+      const st = await fs.promises.stat(f).catch(() => null);
+      if (!st?.isFile()) continue;
+      const m = hashMemo.get(f);
+      if (m && m.size === st.size && m.mtimeMs === st.mtimeMs) out.set(f, m.sha);
+      else todo.push([f, st]);
+    }
+    const hash = async (chunk) => {
+      // -z: one NUL-ended «<sha>  <name>» per file, names left unescaped
+      const { stdout } = await run("sha256sum", ["-z", "--", ...chunk.map(([f]) => f)], { maxBuffer: 16 * 1024 * 1024 });
+      const shas = stdout.split("\0").filter(Boolean).map((l) => l.slice(0, 64));
+      if (shas.length !== chunk.length) throw new Error(`sha256sum gave ${shas.length} hashes for ${chunk.length} files`);
+      chunk.forEach(([f, st], k) => {
+        hashMemo.set(f, { size: st.size, mtimeMs: st.mtimeMs, sha: shas[k] });
+        out.set(f, shas[k]);
+      });
+    };
+    for (let i = 0; i < todo.length; i += 100) {
+      const chunk = todo.slice(i, i + 100);
+      try {
+        await hash(chunk);
+      } catch {
+        // one file of a live folder gone between the walk and the hash: the rest one by one
+        for (const one of chunk) await hash([one]).catch(() => {});
+      }
+    }
+    if (hashMemo.size > 50_000) for (const k of [...hashMemo.keys()].slice(0, hashMemo.size - 40_000)) hashMemo.delete(k);
+    return out;
+  }
+
+  /** Whether cache/<sha> is there and young enough to lean on (an hour's memory of a look). */
+  async function inCache(bucket, sha) {
+    const key = `${bucket}/${sha}`;
+    const now = Date.now();
+    const seen = cachedAt.get(key);
+    if (seen && now - seen.checked < 3_600_000 && now - seen.created < CACHE_FRESH_MS) return true;
+    const res = await fetch(`${gcsObject(bucket, `cache/${sha}`)}?fields=timeCreated`, { headers: { Authorization: `Bearer ${await gcpToken()}` } });
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return false;
+    }
+    if (!res.ok) throw new Error(`GCS cache check cache/${sha}: HTTP ${res.status}`);
+    const created = Date.parse((await res.json()).timeCreated);
+    if (!(now - created < CACHE_FRESH_MS)) return false;
+    cachedAt.set(key, { created, checked: now });
+    return true;
+  }
+
+  /** Puts a file under cache/<sha> unless it is there; the bytes it had to send. */
+  async function ensureCached(bucket, sha, file, size) {
+    if (await inCache(bucket, sha)) return 0;
+    const res = await fetch(
+      `https://storage.googleapis.com/upload/storage/v1/b/${encodeURIComponent(bucket)}/o?uploadType=media&name=${encodeURIComponent(`cache/${sha}`)}`,
+      { method: "POST", headers: { Authorization: `Bearer ${await gcpToken()}` }, body: fs.createReadStream(file), duplex: "half" },
+    );
+    if (!res.ok) throw new Error(`GCS upload cache/${sha} (${file}): HTTP ${res.status}`);
+    await res.body?.cancel();
+    cachedAt.set(`${bucket}/${sha}`, { created: Date.now(), checked: Date.now() });
+    return size;
+  }
+
+  /**
+   * A finished job's outputs are already in the bucket: copy each into the
+   * cache there (no bytes through the instance), and remember the hash of
+   * every place it was written to, so the next step finds it cached.
+   */
+  async function cacheOutputs(bucket, saved, restored) {
+    for (const s of saved) {
+      const st = await fs.promises.stat(s.dest).catch(() => null);
+      if (!st || !cacheable(s.dest, st.size)) continue;
+      const sha = (await hashFiles([s.dest])).get(s.dest);
+      if (!sha) continue;
+      for (const to of restored.get(path.basename(s.dest)) ?? []) {
+        const t = await fs.promises.stat(to).catch(() => null);
+        if (t?.size === st.size) hashMemo.set(to, { size: t.size, mtimeMs: t.mtimeMs, sha });
+      }
+      if (await inCache(bucket, sha)) continue;
+      let rewriteToken = "";
+      do {
+        const res = await fetch(
+          `${gcsObject(bucket, s.object)}/rewriteTo/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(`cache/${sha}`)}${rewriteToken ? `?rewriteToken=${encodeURIComponent(rewriteToken)}` : ""}`,
+          { method: "POST", headers: { Authorization: `Bearer ${await gcpToken()}` } },
+        );
+        if (!res.ok) throw new Error(`GCS rewrite ${s.object} → cache/${sha}: HTTP ${res.status}`);
+        const r = await res.json();
+        rewriteToken = r.done ? "" : r.rewriteToken;
+      } while (rewriteToken);
+      cachedAt.set(`${bucket}/${sha}`, { created: Date.now(), checked: Date.now() });
+    }
+  }
+
   async function buildBundle(workspace, jobId, bucket, a) {
     if (DATA !== "/data") throw new Error(`skill_script needs the instance home at /data (this one is ${DATA})`);
     const wsRoot = path.join(DATA, "workspaces", workspace);
@@ -354,30 +485,64 @@ export default async function activate(ctx) {
     }
     if (budget.bytes > MAX_BUNDLE) throw new Error(`bundle would be ${Math.round(budget.bytes / 1e9)} GB — narrow cwd to the files this build needs`);
 
+    // media through the cache: each distinct file sent once, ever
+    const cached = [];
+    let sent = 0;
+    if (bundleCache) {
+      const big = [];
+      for (const f of files) {
+        const st = await fs.promises.stat(f).catch(() => null);
+        if (st?.isFile() && cacheable(f, st.size)) big.push([f, st.size]);
+      }
+      const shas = await hashFiles(big.map(([f]) => f));
+      const once = new Map();
+      for (const [f, size] of big) {
+        const sha = shas.get(f);
+        if (!sha) continue; // gone since the walk — tar would have skipped it too
+        if (!once.has(sha)) once.set(sha, [f, size]);
+        cached.push({ p: f.slice(1), sha, mtime: Math.floor(hashMemo.get(f).mtimeMs / 1000), size });
+        files.delete(f);
+      }
+      await eachLimit([...once], 6, async ([sha, [f, size]]) => {
+        sent += await ensureCached(bucket, sha, f, size);
+      });
+    }
+
     const tmp = await fs.promises.mkdtemp(path.join(buildDir, "rg-"));
     try {
       const list = path.join(tmp, "files.txt");
-      fs.writeFileSync(list, [...files].map((f) => f.slice(1)).join("\n"));
+      await fs.promises.writeFile(list, [...files].map((f) => f.slice(1)).join("\n"));
       const tgz = path.join(tmp, "bundle.tgz");
       // a live work folder: a temp file listed a moment ago may be gone by now —
       // that failed the whole submission («Cannot stat»)
       await run("tar", ["-czf", tgz, "--ignore-failed-read", "-C", "/", "--files-from", list], { maxBuffer: 16 * 1024 * 1024 });
+      const upload = async (dest, body) => {
+        const res = await fetch(
+          `https://storage.googleapis.com/upload/storage/v1/b/${encodeURIComponent(bucket)}/o?uploadType=media&name=${encodeURIComponent(dest)}`,
+          { method: "POST", headers: { Authorization: `Bearer ${await gcpToken()}` }, body, duplex: "half" },
+        );
+        if (!res.ok) throw new Error(`GCS upload ${dest}: HTTP ${res.status}`);
+        await res.body?.cancel();
+      };
       const dest = `inbox/${jobId}/bundle.tgz`;
-      const res = await fetch(
-        `https://storage.googleapis.com/upload/storage/v1/b/${encodeURIComponent(bucket)}/o?uploadType=media&name=${encodeURIComponent(dest)}`,
-        { method: "POST", headers: { Authorization: `Bearer ${await gcpToken()}` }, body: fs.createReadStream(tgz), duplex: "half" },
-      );
-      if (!res.ok) throw new Error(`GCS upload bundle: HTTP ${res.status}`);
+      await upload(dest, fs.createReadStream(tgz));
+      const tgzBytes = (await fs.promises.stat(tgz)).size;
+      const extra = {};
+      if (cached.length) {
+        extra.cache_manifest = `inbox/${jobId}/cache.json`;
+        await upload(extra.cache_manifest, JSON.stringify(cached.map(({ p, sha, mtime }) => ({ p, sha, mtime }))));
+      }
       return {
-        args: { bundle: dest, entry, argv, cwd, outputs, timeout_min: Number(a.timeout_min) > 0 ? Number(a.timeout_min) : 25 },
-        inputs: [dest],
+        args: { bundle: dest, ...extra, entry, argv, cwd, outputs, timeout_min: Number(a.timeout_min) > 0 ? Number(a.timeout_min) : 25 },
+        inputs: [dest, ...(extra.cache_manifest ? [extra.cache_manifest] : [])],
         restore: Object.fromEntries(outputs.map((o) => [path.basename(o), o])),
-        files: files.size,
-        mb: Math.round(fs.statSync(tgz).size / 1e6),
+        files: files.size + cached.length,
+        mb: Math.round((tgzBytes + cached.reduce((s, c) => s + c.size, 0)) / 1e6),
+        sentMb: cached.length ? Math.round((tgzBytes + sent) / 1e6) : null,
         skipped: [...skipped],
       };
     } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      await fs.promises.rm(tmp, { recursive: true, force: true });
     }
   }
 
@@ -420,24 +585,29 @@ export default async function activate(ctx) {
     if (job.outputs?.length) {
       try {
         const saved = await fetchOutputs(job, jobId);
-        where = `\nOutputs (already in your workspace artifacts):\n${saved.map((o) => `- ${o}`).join("\n")}`;
+        where = `\nOutputs (already in your workspace artifacts):\n${saved.map((o) => `- ${o.rel}`).join("\n")}`;
+        const restored = new Map();
         if (job.restore) {
           // skill_script: put each file back where the script writes it, so the
           // next step finds it in place; run.log is the gate's raw output
           const back = [];
           let tail = "";
-          for (const rel of saved) {
-            const src = path.join(ctx.paths.workspaceArtifacts(job.workspace), rel.slice("artifacts/".length));
-            const name = path.basename(rel);
-            if (name === "run.log") tail = fs.readFileSync(src, "utf8").slice(-1500);
+          for (const s of saved) {
+            const name = path.basename(s.dest);
+            if (name === "run.log") tail = (await fs.promises.readFile(s.dest, "utf8")).slice(-1500);
             const to = job.restore[name];
             if (!to) continue;
-            fs.mkdirSync(path.dirname(to), { recursive: true });
-            fs.copyFileSync(src, to);
+            await fs.promises.mkdir(path.dirname(to), { recursive: true });
+            // a render is tens of MB: copied on the server's thread it held it for seconds
+            await fs.promises.copyFile(s.dest, to);
             back.push(to);
+            restored.set(name, [to]);
           }
-          where = `\nFiles are back where the script writes them:\n${back.map((o) => `- ${o}`).join("\n")}\nFull log (paste it whole where a gate asks for raw output): ${saved.find((r) => r.endsWith("/run.log")) ?? "run.log"}${tail ? `\nLog tail:\n${tail}` : ""}`;
+          where = `\nFiles are back where the script writes them:\n${back.map((o) => `- ${o}`).join("\n")}\nFull log (paste it whole where a gate asks for raw output): ${saved.find((s) => s.rel.endsWith("/run.log"))?.rel ?? "run.log"}${tail ? `\nLog tail:\n${tail}` : ""}`;
         }
+        // after the wake below; a step submitted before this lands just sends the file
+        if (bundleCache)
+          setImmediate(() => cacheOutputs(job.bucket || defaultBucket, saved, restored).catch((e) => log.warn(`job ${jobId}: outputs not cached: ${e.message}`)));
       } catch (e) {
         log.warn(`job ${jobId}: output download failed: ${e.message}`);
         where = `\nOutputs are in the shared bucket (download to artifacts FAILED: ${e.message}):\n${job.outputs.map((o) => `- ${o}`).join("\n")}`;
@@ -512,7 +682,7 @@ export default async function activate(ctx) {
           parsedArgs = b.args;
           stagedInputs = b.inputs;
           restore = b.restore;
-          bundleNote = ` Bundle: ${b.files} files, ${b.mb} MB.${b.skipped.length ? ` Not shipped (a whole artifacts folder, workspace or home — name the folder the script needs instead): ${b.skipped.join(", ")}.` : ""}`;
+          bundleNote = ` Bundle: ${b.files} files, ${b.mb} MB${b.sentMb !== null ? ` (${b.sentMb} MB sent now — the rest was already on the runner)` : ""}.${b.skipped.length ? ` Not shipped (a whole artifacts folder, workspace or home — name the folder the script needs instead): ${b.skipped.join(", ")}.` : ""}`;
         } else {
           stagedInputs = await stageInputs(call.workspace, jobId, jobBucket, parsedInputs);
           // args may reference the same artifacts/ paths — rewrite them in lockstep

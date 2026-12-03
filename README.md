@@ -115,3 +115,16 @@ A named folder that holds a whole artifacts folder, workspace, `/data/home`,
 `/data/tools` or `/data/skills` is not shipped — a skill's note about where
 results go is not an input — and the agent is told which ones were left out.
 The walk is asynchronous and stops at 20 000 files or 3 GB (0.6.3).
+
+**Media cache (0.7, `bundle_cache: true`).** A work folder holds every earlier
+version of an order: one master in five folders of the same bundle, a step
+shipping 1–2 GB to use 50–300 MB, 118 GB uploaded by one team in eleven hours
+(2026-12-02). With the cache on, each media file of 1 MB or more is hashed
+(`sha256sum`, off the server's thread, remembered by size and mtime) and kept
+once in the bucket under `cache/<sha256>`; the bundle carries the small files,
+and `inbox/<job>/cache.json` lists path → hash for the worker to copy back
+before the run. A finished job's outputs are copied into the cache inside the
+bucket, so the next step does not send them up again. Turn it on only with a
+worker that reads `cache_manifest` (cloud-runner-montage ≥ 0.6.14) and a
+lifecycle rule deleting `cache/` after 7 days; an object older than 5 days is
+written again before a job leans on it.
