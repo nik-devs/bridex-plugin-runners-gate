@@ -310,7 +310,9 @@ export default async function activate(ctx) {
   // copies the rest out of its mounted bucket. A job's outputs are copied
   // into the cache inside the bucket, so they never come back up.
   const bundleCache = cfg.bundle_cache === true;
-  const CACHE_MIN = 1_000_000;
+  // voice and sound stems are a few hundred KB each — a step carried 455 of
+  // them (149 MB) in every bundle while its videos came from the cache
+  const CACHE_MIN = 128_000;
   // the bucket's lifecycle deletes cache/ objects 7 days after they were
   // written; one older than this is written again before a job leans on it
   const CACHE_FRESH_MS = 5 * 86_400_000;

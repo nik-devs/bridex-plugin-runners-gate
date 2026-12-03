@@ -119,7 +119,7 @@ The walk is asynchronous and stops at 20 000 files or 3 GB (0.6.3).
 **Media cache (0.7, `bundle_cache: true`).** A work folder holds every earlier
 version of an order: one master in five folders of the same bundle, a step
 shipping 1–2 GB to use 50–300 MB, 118 GB uploaded by one team in eleven hours
-(2026-12-02). With the cache on, each media file of 1 MB or more is hashed
+(2026-12-02). With the cache on, each media file of 128 KB or more is hashed
 (`sha256sum`, off the server's thread, remembered by size and mtime) and kept
 once in the bucket under `cache/<sha256>`; the bundle carries the small files,
 and `inbox/<job>/cache.json` lists path → hash for the worker to copy back
